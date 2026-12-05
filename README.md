@@ -38,12 +38,18 @@ Bank B invoice (6 fields)
 ```
 .
 ├── Makefile                      # db-*, migrate-*, seed*, backend/frontend/dev/test
-├── docker-compose.yml            # postgres:16-alpine, named volume pgdata, healthcheck, host port 5433
+├── docker-compose.yml            # dev: postgres:16-alpine only, named volume pgdata, host port 5433
+├── docker-compose.prod.yml       # prod: db + backend + nginx frontend, single published port ${APP_PORT}
+├── .dockerignore                 # keeps .env*, .venv, node_modules, PDFs, SWIFT spec out of images
+├── .env.prod.example             # template for the git-ignored .env.prod
+├── deploy/deploy.sh              # guarded one-shot production deploy (secrets + port checks, health wait)
 ├── docker/postgres/init/
 │   └── 01_readonly_role.sql      # llm_readonly login role, default_transaction_read_only
 ├── backend/
 │   ├── alembic.ini / alembic/    # schema migrations (env.py reads config.settings)
 │   │   └── versions/0001_initial_schema.py
+│   ├── Dockerfile / entrypoint.sh # prod image (python:3.12-slim, non-root) + migrate/grant/seed on start
+│   ├── bootstrap.py              # pre/post-migrate steps used by entrypoint.sh
 │   ├── main.py                   # FastAPI routes
 │   ├── config.py                 # pydantic-settings, .env driven
 │   ├── db.py                     # engine, sessions, create_all, read-only grants
@@ -63,6 +69,7 @@ Bank B invoice (6 fields)
 │   ├── requirements.txt
 │   └── .env.example
 └── frontend/                     # React 18 + Vite + TypeScript + Tailwind + react-router-dom 6
+    ├── Dockerfile / nginx.conf   # multi-stage build → nginx:alpine, SPA fallback, /api reverse proxy
     ├── src/views/ReviewView.tsx  # queue, verdict cards, SQL trace, decision drawer
     ├── src/views/RegisterView.tsx
     ├── src/views/EvaluationView.tsx
@@ -174,6 +181,107 @@ code path still works with OpenAI (`gpt-4o-mini`) and Ollama's OpenAI shim. In D
 every assistant tool-call turn is replayed with its original `reasoning_content`, which the API
 requires on follow-up requests; temperature is omitted in that mode. No offline replay exists:
 without a key the UI states `LLM not configured` and the LLM track is skipped.
+
+---
+
+## Production Deployment (Docker)
+
+A self-contained production stack for a single Linux server that may already host other Docker
+projects. It publishes **one** host port and nothing else:
+
+```
+Internet ──► :${APP_PORT} (default 8080)
+                 │
+          ftec5510-prod-frontend   nginx:alpine, serves dist/, proxies /api/ → backend:8000
+                 │  (network ftec5510_prod_web)
+          ftec5510-prod-backend    python:3.12-slim, non-root `appuser`, uvicorn :8000 (not published)
+                 │  (network ftec5510_prod_data, internal: no internet)
+          ftec5510-prod-db         postgres:16-alpine, volume ftec5510_prod_pgdata (not published)
+```
+
+* Project name `ftec5510-prod`, container names `ftec5510-prod-*`, networks `ftec5510_prod_*` and volume
+  `ftec5510_prod_pgdata` are all distinct from the dev `docker-compose.yml` and from any other project, so
+  `5432`, `5433` and `8000` on the host are never touched.
+* The frontend is served **without a login prompt** (demo-friendly). Instead Nginx applies a gentle
+  per-IP rate limit on `/api/` (30 requests/minute, burst 15 → HTTP 429) so a scraper cannot burn
+  LLM quota, plus `server_tokens off`, `client_max_body_size 1m`, `X-Content-Type-Options`,
+  `X-Frame-Options`, `Referrer-Policy`, SPA fallback for deep links and a 180 s proxy read timeout for
+  batch LLM evaluation.
+* On every backend start `entrypoint.sh` runs `python bootstrap.py pre-migrate` (wait for PostgreSQL,
+  then `ALTER ROLE llm_readonly WITH PASSWORD …` from `LLM_READONLY_PASSWORD`, quoted with
+  `psycopg.sql.Literal`), `alembic upgrade head`, `python bootstrap.py post-migrate`
+  (`grant_readonly_role()` + idempotent `seed_if_empty()`), then `uvicorn` without `--reload`.
+* All three services use `restart: unless-stopped`, health checks and capped JSON log files.
+
+### 1. Prepare the server
+
+```bash
+git clone <your-github-repo-url> ftec5510 && cd ftec5510
+cp .env.prod.example .env.prod
+chmod 600 .env.prod            # secrets are readable by your user only
+nano .env.prod                 # set APP_PORT, POSTGRES_PASSWORD, LLM_READONLY_PASSWORD, LLM_API_KEY
+```
+
+`.env.prod` is listed in `.gitignore` and `.dockerignore`; it is never committed or copied into an image.
+
+| Variable | Purpose |
+|---|---|
+| `APP_PORT` | The only host port published (default `8080`). Choose one that is free on the server. |
+| `POSTGRES_PASSWORD` | App database superuser password. Must not be `CHANGE_ME…` or the dev default. |
+| `LLM_READONLY_PASSWORD` | Password for the `llm_readonly` role; applied with `ALTER ROLE` on every start. |
+| `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_THINKING` | Same meaning as in `backend/.env`. Empty key ⇒ baseline-only mode. |
+
+### 2. Deploy
+
+```bash
+./deploy/deploy.sh
+```
+
+The script:
+
+1. refuses to run if `.env.prod` is missing, still contains `CHANGE_ME`, or reuses the development
+   passwords `ftec_dev_password` / `llm_readonly_pw`;
+2. checks whether `APP_PORT` is already listening on the host. If another process or container owns it,
+   the script exits with instructions to change `APP_PORT` in `.env.prod`. It never stops or restarts
+   anything that is not part of this stack (a redeploy of this stack on its own port is allowed);
+3. runs `docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build`;
+4. waits for the backend and frontend health checks, then `curl`s
+   `http://127.0.0.1:${APP_PORT}/api/health` and requires HTTP 200.
+
+Open the firewall only for that port, e.g. with ufw:
+
+```bash
+sudo ufw allow 8080/tcp        # replace 8080 with your APP_PORT
+```
+
+Then open `http://<server-ip>:8080/` in a browser. No password prompt; the demo loads directly.
+
+### 3. Day-2 operations
+
+```bash
+PROD="docker compose -p ftec5510-prod -f docker-compose.prod.yml --env-file .env.prod"
+$PROD ps                              # status + health
+$PROD logs -f backend                 # LLM / SQL trace logs
+git pull && ./deploy/deploy.sh        # redeploy with new code (database kept)
+./deploy/deploy.sh --no-build         # restart without rebuilding images
+$PROD down                            # stop; keeps volume ftec5510_prod_pgdata
+$PROD down -v                         # stop AND delete the production database
+$PROD exec db psql -U ftec -d ftec5510_trade_finance -c '\dt'
+```
+
+Resetting demo data is the same as in dev: the **Reset** button in the UI or `POST /api/reset`.
+
+**Rotating secrets.** Change the value in `.env.prod` and run `./deploy/deploy.sh --no-build`.
+`LLM_READONLY_PASSWORD` is re-applied by `ALTER ROLE` on start. `POSTGRES_PASSWORD` is only read by the
+PostgreSQL image on first initialisation; to change it later run
+`$PROD exec db psql -U ftec -d ftec5510_trade_finance -c "ALTER ROLE ftec WITH PASSWORD '<new>'"` first,
+then update `.env.prod` and redeploy.
+
+### Validate the compose file locally
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod.example config
+```
 
 ---
 
@@ -325,3 +433,9 @@ make test                          # or: cd backend && ./.venv/bin/python -m pyt
   Switch to `gpt-4o-mini`, `deepseek-chat`, or a local tool-capable model.
 * **`LLM not configured`** — set `LLM_API_KEY` in `backend/.env` and restart uvicorn.
 * **Full reset** — `make db-reset` (drops the volume), then `make migrate-up && make seed`.
+* **`deploy.sh` says the port is in use** — another service (e.g. the `hackathon` project) listens on
+  `APP_PORT`. Change `APP_PORT` in `.env.prod`; the script never stops other containers.
+* **HTTP 429 from `/api/`** — the Nginx rate limit (30 req/min per IP, burst 15) was hit. Wait a few
+  seconds; tune `limit_req_zone` in `frontend/nginx.conf` if your demo really needs more.
+* **504 on `/api/evaluate`** — the batch LLM run exceeded `proxy_read_timeout 180s`; raise it in
+  `frontend/nginx.conf` or evaluate with `rerun_llm=false`.

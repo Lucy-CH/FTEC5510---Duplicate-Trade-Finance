@@ -18,3 +18,8 @@ frontend/dist/
 FTEC5510_Offline_Demo.html
 SWIFT /
 SWIFT/
+
+# Production secrets (docker-compose.prod.yml / deploy/deploy.sh)
+.env.prod
+.env.prod.*
+!.env.prod.example
