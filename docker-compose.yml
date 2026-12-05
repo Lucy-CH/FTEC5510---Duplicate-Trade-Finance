@@ -1,0 +1,27 @@
+name: ftec5510-trade-finance
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: ftec5510-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ftec}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ftec_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-ftec5510_trade_finance}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ftec} -d ${POSTGRES_DB:-ftec5510_trade_finance}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+
+volumes:
+  pgdata:
+    name: ftec5510_pgdata

@@ -1,0 +1,20 @@
+# Python
+backend/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+backend/.env
+
+# Node
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# macOS
+.DS_Store
+
+# Local course docs, old prototype & local SWIFT spec folder
+*.pdf
+FTEC5510_Offline_Demo.html
+SWIFT /
+SWIFT/
